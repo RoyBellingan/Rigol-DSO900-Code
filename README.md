@@ -9,6 +9,8 @@ g++ -std=c++20 -O2 -Wall -Wextra -o scope_download \
     scope_download.cpp scope_download_main.cpp scope_analyzer.cpp -lfftw3 -pthread
 
 source myenv/bin/activate
+#source .venv/bin/activate
+
 pip install -r requirements.txt
 
 ./scope_download              # all channels 1-4
@@ -91,6 +93,24 @@ v = raw * scale + offset
 ```
 
 `mic_analyzer` and `batRX` still read `_CHAN1.csv`. Pass `--csv` when you need that workflow.
+
+### Voltages that do not match the screen
+
+Reproduced on a DHO924S, firmware 00.01.02:
+
+- **Offset moved after the scope stopped.** `:WAV:PRE?` reports the new offset, but
+  `:WAV:DATA?` still returns codes made with the old one, so every voltage is wrong by
+  the amount the offset moved. Writing `:CHANn:DISP` with the value it already has makes
+  the scope rebuild the record. `scope_download` does this after `:STOP`.
+- **Stopped too early.** `:TRIG:STAT?` goes `RUN` (recording the pre-trigger part), `WAIT`,
+  then `AUTO` or `TD`. A `:STOP` during `RUN` or `WAIT` can return the previous record with
+  no error. `scope_download` waits for both to pass, and warns if the scope never
+  triggers. If you stop the scope by hand too early, this cannot be detected.
+- **Offset moved during the recording.** The record mixes both offsets and cannot be
+  repaired or detected. Capture again.
+
+`:MEAS:ITEM?` is not a safe cross-check: it can be shifted too, and querying a channel
+that is off turns that channel on.
 
 ### `scope_download` options
 

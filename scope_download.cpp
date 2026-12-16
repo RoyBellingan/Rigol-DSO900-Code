@@ -278,6 +278,57 @@ private:
     return static_cast<int>(std::stod(raw));
 }
 
+// Let a running acquisition reach its trigger before :STOP.
+//
+// :TRIG:STAT? goes RUN (filling the pre-trigger part), WAIT, then AUTO or TD. A :STOP
+// during RUN or WAIT can make :WAV:DATA? return the PREVIOUS record without any error.
+void waitForFreshRecord(TcpScpiSession& scope)
+{
+    auto pending = [&] {
+        const std::string state = asciiUpper(trim(scope.query(":TRIG:STAT?")));
+        return state == "RUN" || state == "WAIT";
+    };
+    if (!pending())
+        return;
+
+    // The screen is 10 divisions wide and :TIM:OFFS is the time at its center.
+    const double scale = std::stod(scope.query(":TIM:SCAL?"));
+    const double offset = std::stod(scope.query(":TIM:OFFS?"));
+    const double limitSec = std::max(0.0, 5.0 * scale - offset) * 1.2 + 3.0;
+    std::cout << "No new record yet, waiting up to " << limitSec << " s before :STOP\n"
+              << std::flush;
+
+    const auto start = std::chrono::steady_clock::now();
+    while (pending())
+    {
+        const std::chrono::duration<double> waited = std::chrono::steady_clock::now() - start;
+        if (waited.count() > limitSec)
+        {
+            std::cerr << "WARNING: the scope has not triggered. This download may be the "
+                         "PREVIOUS record.\n";
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
+// Make the stored codes match the offset that :WAV:PRE? reports.
+//
+// If the vertical offset is moved after the scope stops, the preamble reports the new
+// offset while :WAV:DATA? keeps returning codes made with the old one, so every voltage
+// is wrong by exactly the amount the knob moved. Writing a channel display state, even
+// the one it already has, makes the firmware rebuild the record for the current offset.
+// Nothing visible changes on the scope.
+void realignRecordToOffset(TcpScpiSession& scope, const std::string& channel)
+{
+    const std::string command = ":" + channel + ":DISP";
+    const std::string shown = asciiUpper(trim(scope.query(command + "?")));
+    if (shown != "0" && shown != "1" && shown != "ON" && shown != "OFF")
+        throw std::runtime_error("Unexpected reply to " + command + "?: " + shown);
+    scope.writeCmd(command + ((shown == "1" || shown == "ON") ? " ON" : " OFF"));
+    scope.drainErrors("realign " + channel);
+}
+
 void resetWavSubsystem(TcpScpiSession& scope, const std::string& channel, double resetPauseSec,
                        WaveFormat format)
 {
@@ -482,6 +533,27 @@ void resetWavSubsystem(TcpScpiSession& scope, const std::string& channel, double
         std::cout << "  " << channel << ": read " << start << ".." << stop << " / " << points << "\n"
                   << std::flush;
         start = stop + 1;
+    }
+
+    // The realignment is asynchronous. If it landed during the transfer, the start of the
+    // record no longer reads back the same and the voltages cannot be trusted.
+    if (!wf.raw.empty())
+    {
+        const std::size_t checkPoints = std::min<std::size_t>(wf.raw.size(), 1000);
+        scope.writeCmd(":WAV:STAR 1;:WAV:STOP " + std::to_string(checkPoints));
+        const auto again = scope.queryBinaryBlock(":WAV:DATA?");
+        bool same = again.size() == checkPoints * bytesPerPoint;
+        for (std::size_t i = 0; same && i < checkPoints; ++i)
+        {
+            const unsigned code = decodeSample(again.data() + i * bytesPerPoint, format, order);
+            same = static_cast<int>(code) - kCodeBias == wf.raw[i];
+        }
+        if (!same)
+        {
+            throw std::runtime_error(
+                channel + ": the record changed during the transfer, so its voltages are not "
+                "reliable. Download again without touching the scope, or raise --reset-pause.");
+        }
     }
 
     scope.drainErrors("WAV:DATA? " + channel);
@@ -1072,8 +1144,11 @@ DownloadResult runDownload(const DownloadConfig& config)
     std::cout << scope.query("*IDN?") << "\n";
     scope.drainErrors("startup", true);
 
+    waitForFreshRecord(scope);
     scope.writeCmd(":STOP");
     scope.drainErrors("STOP");
+    for (const auto& ch : config.channels)
+        realignRecordToOffset(scope, ch);
 
     result.memoryDepth = acquireMemoryDepth(scope);
     scope.drainErrors("ACQ:MDEP");
